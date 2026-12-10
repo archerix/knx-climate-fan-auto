@@ -1,0 +1,143 @@
+From 1b42da50a7d0b58c422d4e7bcf543536155ddebd Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jo=C3=A3o=20Archer?=
+ <17881152+archerix@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:15:45 +0000
+Subject: [PATCH 1/2] Add DPT 5.100 fan stage to KNX climate fan speed
+
+Allow selecting DPT 5.100 (fan stage) for the fan speed group address of
+UI configured KNX climate entities. Many fan-coil thermostats use this DPT
+for their fan speed objects. It is handled like 5.010 (steps).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ homeassistant/components/knx/climate.py       |  3 +-
+ .../knx/storage/entity_store_schema.py        |  1 +
+ homeassistant/components/knx/strings.json     |  7 ++--
+ .../knx/snapshots/test_websocket.ambr         |  8 ++++
+ tests/components/knx/test_climate.py          | 40 +++++++++++++++++++
+ 5 files changed, 55 insertions(+), 4 deletions(-)
+
+diff --git a/homeassistant/components/knx/climate.py b/homeassistant/components/knx/climate.py
+index 7856cc83..c1a9e87f 100644
+--- a/homeassistant/components/knx/climate.py
++++ b/homeassistant/components/knx/climate.py
+@@ -259,7 +259,8 @@ def _create_climate_ui(
+     fan_speed_mode = (
+         FanSpeedMode.STEP
+         if conf.ga_fan_speed is not None
+-        and conf.ga_fan_speed.dpt == ConfClimateFanSpeedMode.STEPS
++        and conf.ga_fan_speed.dpt
++        in (ConfClimateFanSpeedMode.STEPS, ConfClimateFanSpeedMode.FAN_STAGE)
+         else FanSpeedMode.PERCENT
+     )
+ 
+diff --git a/homeassistant/components/knx/storage/entity_store_schema.py b/homeassistant/components/knx/storage/entity_store_schema.py
+index 54576a4d..ca3f0019 100644
+--- a/homeassistant/components/knx/storage/entity_store_schema.py
++++ b/homeassistant/components/knx/storage/entity_store_schema.py
+@@ -992,6 +992,7 @@ class ConfClimateFanSpeedMode(StrEnum):
+ 
+     PERCENTAGE = "5.001"
+     STEPS = "5.010"
++    FAN_STAGE = "5.100"
+ 
+ 
+ _TEMPERATURE_STEP_SELECTOR = selector.NumberSelector(
+diff --git a/homeassistant/components/knx/strings.json b/homeassistant/components/knx/strings.json
+index 3401896a..e97d358c 100644
+--- a/homeassistant/components/knx/strings.json
++++ b/homeassistant/components/knx/strings.json
+@@ -631,7 +631,7 @@
+               "label": "Default mode"
+             },
+             "fan_max_step": {
+-              "description": "The maximum amount of steps for the fan.",
++              "description": "Number of fan speeds of the device. 3 gives low, medium and high; 1 gives on; other values give numbered steps (Steps / Fan stage) or percentages (Percent).",
+               "label": "Fan steps"
+             },
+             "fan_zero_mode": {
+@@ -654,11 +654,12 @@
+               "label": "Controller status"
+             },
+             "ga_fan_speed": {
+-              "description": "Set the current fan speed.",
++              "description": "Set and read the fan speed. Pick the DPT your device uses: `Percent` (5.001, also for 0-10 V variable fans), `Steps` (5.010) or `Fan stage` (5.100). The speeds offered follow `Fan steps`.",
+               "label": "Fan speed",
+               "options": {
+                 "5_001": "Percent",
+-                "5_010": "Steps"
++                "5_010": "Steps",
++                "5_100": "Fan stage"
+               }
+             },
+             "ga_fan_swing": {
+diff --git a/tests/components/knx/snapshots/test_websocket.ambr b/tests/components/knx/snapshots/test_websocket.ambr
+index ea44eb32..69036a35 100644
+--- a/tests/components/knx/snapshots/test_websocket.ambr
++++ b/tests/components/knx/snapshots/test_websocket.ambr
+@@ -719,6 +719,14 @@
+               'translation_key': '5_010',
+               'value': '5.010',
+             }),
++            dict({
++              'dpt': dict({
++                'main': 5,
++                'sub': 100,
++              }),
++              'translation_key': '5_100',
++              'value': '5.100',
++            }),
+           ]),
+           'passive': True,
+           'state': dict({
+diff --git a/tests/components/knx/test_climate.py b/tests/components/knx/test_climate.py
+index 6ec55d4d..d55d8b32 100644
+--- a/tests/components/knx/test_climate.py
++++ b/tests/components/knx/test_climate.py
+@@ -1081,3 +1081,43 @@ async def test_climate_ui_load(knx: KNXTestKit) -> None:
+         hvac_action="cooling",
+         supported_features=953,
+     )
++
++
++async def test_climate_ui_fan_stage_dpt(
++    hass: HomeAssistant,
++    knx: KNXTestKit,
++    create_ui_entity: KnxEntityGenerator,
++) -> None:
++    """Test fan speed with DPT 5.100 (fan stage) uses steps."""
++    await knx.setup_integration()
++    await create_ui_entity(
++        platform=Platform.CLIMATE,
++        entity_data={"name": "test"},
++        knx_data={
++            "ga_temperature_current": {"state": "0/0/1"},
++            "target_temperature": {
++                "ga_temperature_target": {"write": "1/1/1", "state": "1/1/2"},
++            },
++            "ga_fan_speed": {"write": "1/4/1", "state": "1/4/2", "dpt": "5.100"},
++            "fan_max_step": 3,
++            "fan_zero_mode": "off",
++            "sync_state": True,
++        },
++    )
++    await knx.assert_read("0/0/1", response=RAW_FLOAT_20_0, ignore_order=True)
++    await knx.assert_read("1/1/2", response=RAW_FLOAT_20_0, ignore_order=True)
++    await knx.assert_read("1/4/2", response=(0x02,), ignore_order=True)
++    knx.assert_state(
++        "climate.test",
++        HVACMode.HEAT,
++        fan_mode="medium",
++        fan_modes=["off", "low", "medium", "high"],
++    )
++    await hass.services.async_call(
++        "climate",
++        "set_fan_mode",
++        {"entity_id": "climate.test", "fan_mode": "high"},
++        blocking=True,
++    )
++    await knx.assert_write("1/4/1", (0x03,))
++    knx.assert_state("climate.test", HVACMode.HEAT, fan_mode="high")
+-- 
+2.53.0
+

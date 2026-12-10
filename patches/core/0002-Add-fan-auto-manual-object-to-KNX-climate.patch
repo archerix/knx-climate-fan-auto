@@ -1,0 +1,570 @@
+From a63af2793b68ca3f1f59018e737da67f5da3648d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jo=C3=A3o=20Archer?=
+ <17881152+archerix@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:16:31 +0000
+Subject: [PATCH 2/2] Add fan auto/manual object to KNX climate
+
+Fan-coil thermostats usually have a separate 1-bit object that switches
+the fan between automatic and manual speed. Support it with
+`fan_auto_address` / `fan_auto_state_address` / `fan_auto_invert` (YAML)
+and `ga_fan_auto` / `fan_auto_invert` (UI).
+
+When configured, the fan modes are `auto` followed by the configured
+speeds, without a speed 0 mode, as these controllers stop the fan only
+when the thermostat is off. Selecting a speed switches to manual first.
+The `fan_zero_mode` option keeps working for AC units without such an
+object and is ignored when a fan auto address is set.
+
+Requires the xknx release with Climate fan auto support.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ homeassistant/components/knx/climate.py       |  51 +++--
+ homeassistant/components/knx/const.py         |   1 +
+ homeassistant/components/knx/schema.py        |   7 +
+ homeassistant/components/knx/storage/const.py |   1 +
+ .../knx/storage/entity_store_schema.py        |   4 +
+ homeassistant/components/knx/strings.json     |  14 +-
+ .../knx/snapshots/test_websocket.ambr         |  41 ++++
+ tests/components/knx/test_climate.py          | 201 ++++++++++++++++++
+ tests/components/knx/test_config_store.py     |   1 +
+ 9 files changed, 306 insertions(+), 15 deletions(-)
+
+diff --git a/homeassistant/components/knx/climate.py b/homeassistant/components/knx/climate.py
+index c1a9e87f..383345ca 100644
+--- a/homeassistant/components/knx/climate.py
++++ b/homeassistant/components/knx/climate.py
+@@ -14,6 +14,7 @@ from xknx.remote_value.remote_value_setpoint_shift import SetpointShiftMode
+ 
+ from homeassistant import config_entries
+ from homeassistant.components.climate import (
++    FAN_AUTO,
+     FAN_HIGH,
+     FAN_LOW,
+     FAN_MEDIUM,
+@@ -184,6 +185,11 @@ def _create_climate_yaml(xknx: XKNX, config: ConfigType) -> XknxClimate:
+             ClimateSchema.CONF_FAN_SPEED_STATE_ADDRESS
+         ),
+         fan_speed_mode=config[ClimateConf.FAN_SPEED_MODE],
++        group_address_fan_auto=config.get(ClimateSchema.CONF_FAN_AUTO_ADDRESS),
++        group_address_fan_auto_state=config.get(
++            ClimateSchema.CONF_FAN_AUTO_STATE_ADDRESS
++        ),
++        fan_auto_invert=config[ClimateConf.FAN_AUTO_INVERT],
+         group_address_swing=config.get(ClimateSchema.CONF_SWING_ADDRESS),
+         group_address_swing_state=config.get(ClimateSchema.CONF_SWING_STATE_ADDRESS),
+         group_address_horizontal_swing=config.get(
+@@ -290,6 +296,9 @@ def _create_climate_ui(
+         group_address_fan_speed=write_address(conf.ga_fan_speed),
+         group_address_fan_speed_state=state_and_passive(conf.ga_fan_speed),
+         fan_speed_mode=fan_speed_mode,
++        group_address_fan_auto=write_address(conf.ga_fan_auto),
++        group_address_fan_auto_state=state_and_passive(conf.ga_fan_auto),
++        fan_auto_invert=conf.fan_auto_invert,
+         group_address_humidity_state=state_and_passive(conf.ga_humidity_current),
+         group_address_swing=write_address(conf.ga_fan_swing),
+         group_address_swing_state=state_and_passive(conf.ga_fan_swing),
+@@ -311,6 +320,7 @@ class _KnxClimate(ClimateEntity, _KnxEntityBase):
+     _last_hvac_mode: HVACMode
+     fan_zero_mode: str
+     _fan_modes_percentages: list[int]
++    _fan_speed_modes: list[str]
+ 
+     def _init_from_device_config(
+         self,
+@@ -351,28 +361,35 @@ class _KnxClimate(ClimateEntity, _KnxEntityBase):
+         self._fan_modes_percentages = [
+             int(100 * i / fan_max_step) for i in range(fan_max_step + 1)
+         ]
++        self._fan_speed_modes = []
+         if device.fan_speed is not None and device.fan_speed.initialized:
+             self._attr_supported_features |= ClimateEntityFeature.FAN_MODE
+ 
+             if fan_max_step == 3:
+-                self._attr_fan_modes = [
++                self._fan_speed_modes = [
+                     fan_zero_mode,
+                     FAN_LOW,
+                     FAN_MEDIUM,
+                     FAN_HIGH,
+                 ]
+             elif fan_max_step == 2:
+-                self._attr_fan_modes = [fan_zero_mode, FAN_LOW, FAN_HIGH]
++                self._fan_speed_modes = [fan_zero_mode, FAN_LOW, FAN_HIGH]
+             elif fan_max_step == 1:
+-                self._attr_fan_modes = [fan_zero_mode, FAN_ON]
++                self._fan_speed_modes = [fan_zero_mode, FAN_ON]
+             elif device.fan_speed_mode is FanSpeedMode.STEP:
+-                self._attr_fan_modes = [fan_zero_mode] + [
++                self._fan_speed_modes = [fan_zero_mode] + [
+                     str(i) for i in range(1, fan_max_step + 1)
+                 ]
+             else:
+-                self._attr_fan_modes = [fan_zero_mode] + [
++                self._fan_speed_modes = [fan_zero_mode] + [
+                     f"{percentage}%" for percentage in self._fan_modes_percentages[1:]
+                 ]
++            if device.fan_auto.initialized:
++                # fan-coil controller: "auto" or one of its speeds. Speed 0 is
++                # only used while the controller is off, so it is no fan mode.
++                self._attr_fan_modes = [FAN_AUTO, *self._fan_speed_modes[1:]]
++            else:
++                self._attr_fan_modes = self._fan_speed_modes
+ 
+         if device.swing.initialized:
+             self._attr_supported_features |= ClimateEntityFeature.SWING_MODE
+@@ -543,36 +560,46 @@ class _KnxClimate(ClimateEntity, _KnxEntityBase):
+     @override
+     def fan_mode(self) -> str | None:
+         """Return the fan setting."""
++        if self._device.current_fan_auto:
++            return FAN_AUTO
+ 
+         fan_speed = self._device.current_fan_speed
+ 
+-        if not fan_speed or self._attr_fan_modes is None:
++        if not fan_speed or not self._fan_speed_modes:
++            if self._device.fan_auto.initialized:
++                return None  # manual speed 0: the controller is off
+             return self.fan_zero_mode
+ 
+         if self._device.fan_speed_mode is FanSpeedMode.STEP:
+             # DPT 5.010 fits any 1-byte value (0-255), so a gateway may report
+             # a step beyond the configured fan_max_step
+-            if fan_speed >= len(self._attr_fan_modes):
++            if fan_speed >= len(self._fan_speed_modes):
+                 return None
+-            return self._attr_fan_modes[fan_speed]
++            return self._fan_speed_modes[fan_speed]
+ 
+         # Find the closest fan mode percentage
+         closest_percentage = min(
+             self._fan_modes_percentages[1:],  # fan_speed == 0 is handled above
+             key=lambda x: abs(x - fan_speed),
+         )
+-        return self._attr_fan_modes[
++        return self._fan_speed_modes[
+             self._fan_modes_percentages.index(closest_percentage)
+         ]
+ 
+     @override
+     async def async_set_fan_mode(self, fan_mode: str) -> None:
+         """Set fan mode."""
+-
+-        if self._attr_fan_modes is None:
++        if self._device.fan_auto.initialized:
++            # a fixed speed needs manual mode, or the controller overrides it
++            await self._device.set_fan_auto(fan_mode == FAN_AUTO)
++            if fan_mode == FAN_AUTO:
++                return
++            # speed 0 is not offered (index 0 = "auto" in _attr_fan_modes)
++
++        if not self._fan_speed_modes:
+             return
+ 
+-        fan_mode_index = self._attr_fan_modes.index(fan_mode)
++        fan_mode_index = self._fan_speed_modes.index(fan_mode)
+ 
+         if self._device.fan_speed_mode is FanSpeedMode.STEP:
+             await self._device.set_fan_speed(fan_mode_index)
+diff --git a/homeassistant/components/knx/const.py b/homeassistant/components/knx/const.py
+index 339ca70c..be63c1aa 100644
+--- a/homeassistant/components/knx/const.py
++++ b/homeassistant/components/knx/const.py
+@@ -285,6 +285,7 @@ class ClimateConf:
+     FAN_MAX_STEP: Final = "fan_max_step"
+     FAN_SPEED_MODE: Final = "fan_speed_mode"
+     FAN_ZERO_MODE: Final = "fan_zero_mode"
++    FAN_AUTO_INVERT: Final = "fan_auto_invert"
+ 
+ 
+ class FanConf:
+diff --git a/homeassistant/components/knx/schema.py b/homeassistant/components/knx/schema.py
+index 4f5a6eab..be56b76c 100644
+--- a/homeassistant/components/knx/schema.py
++++ b/homeassistant/components/knx/schema.py
+@@ -402,6 +402,8 @@ class ClimateSchema(KNXPlatformSchema):
+     CONF_ON_OFF_STATE_ADDRESS = "on_off_state_address"
+     CONF_FAN_SPEED_ADDRESS = "fan_speed_address"
+     CONF_FAN_SPEED_STATE_ADDRESS = "fan_speed_state_address"
++    CONF_FAN_AUTO_ADDRESS = "fan_auto_address"
++    CONF_FAN_AUTO_STATE_ADDRESS = "fan_auto_state_address"
+     CONF_HUMIDITY_STATE_ADDRESS = "humidity_state_address"
+     CONF_SWING_ADDRESS = "swing_address"
+     CONF_SWING_STATE_ADDRESS = "swing_state_address"
+@@ -502,6 +504,11 @@ class ClimateSchema(KNXPlatformSchema):
+                 probatio.Optional(
+                     ClimateConf.FAN_ZERO_MODE, default=FAN_OFF
+                 ): probatio.Coerce(FanZeroMode),
++                probatio.Optional(CONF_FAN_AUTO_ADDRESS): ga_list_validator,
++                probatio.Optional(CONF_FAN_AUTO_STATE_ADDRESS): ga_list_validator,
++                probatio.Optional(
++                    ClimateConf.FAN_AUTO_INVERT, default=False
++                ): cv.boolean,
+                 probatio.Optional(CONF_SWING_ADDRESS): ga_list_validator,
+                 probatio.Optional(CONF_SWING_STATE_ADDRESS): ga_list_validator,
+                 probatio.Optional(CONF_SWING_HORIZONTAL_ADDRESS): ga_list_validator,
+diff --git a/homeassistant/components/knx/storage/const.py b/homeassistant/components/knx/storage/const.py
+index 06f0fb11..abf3da88 100644
+--- a/homeassistant/components/knx/storage/const.py
++++ b/homeassistant/components/knx/storage/const.py
+@@ -41,6 +41,7 @@ CONF_GA_ON_OFF: Final = "ga_on_off"
+ CONF_GA_CONTROLLER_MODE: Final = "ga_controller_mode"
+ CONF_GA_CONTROLLER_STATUS: Final = "ga_controller_status"
+ CONF_GA_FAN_SPEED: Final = "ga_fan_speed"
++CONF_GA_FAN_AUTO: Final = "ga_fan_auto"
+ CONF_GA_FAN_SWING: Final = "ga_fan_swing"
+ CONF_GA_FAN_SWING_HORIZONTAL: Final = "ga_fan_swing_horizontal"
+ 
+diff --git a/homeassistant/components/knx/storage/entity_store_schema.py b/homeassistant/components/knx/storage/entity_store_schema.py
+index ca3f0019..6c8f4ba1 100644
+--- a/homeassistant/components/knx/storage/entity_store_schema.py
++++ b/homeassistant/components/knx/storage/entity_store_schema.py
+@@ -1198,6 +1198,10 @@ class ClimateKnxConfig:
+         selector.NumberSelector(selector.NumberSelectorConfig(min=1, max=100, step=1)),
+         probatio.Coerce(int),
+     ] = 3
++    ga_fan_auto: Annotated[
++        GroupAddressConfig | None, ga(valid_dpt=["1.001", "1.002", "1.003"])
++    ] = None
++    fan_auto_invert: Annotated[bool, selector.BooleanSelector()] = False
+     fan_zero_mode: Annotated[
+         str,
+         Key(required=True),
+diff --git a/homeassistant/components/knx/strings.json b/homeassistant/components/knx/strings.json
+index e97d358c..e137d844 100644
+--- a/homeassistant/components/knx/strings.json
++++ b/homeassistant/components/knx/strings.json
+@@ -630,13 +630,17 @@
+               "description": "Climate mode to be set on initialization.",
+               "label": "Default mode"
+             },
++            "fan_auto_invert": {
++              "description": "Only if your device uses `0` = automatic and `1` = manual. Most devices use `1` = automatic.",
++              "label": "Invert fan auto/manual (fan-coil units)"
++            },
+             "fan_max_step": {
+               "description": "Number of fan speeds of the device. 3 gives low, medium and high; 1 gives on; other values give numbered steps (Steps / Fan stage) or percentages (Percent).",
+               "label": "Fan steps"
+             },
+             "fan_zero_mode": {
+-              "description": "Set the mode that represents fan speed `0`.",
+-              "label": "Zero fan speed mode",
++              "description": "For AC units without a separate auto object, often via a gateway: what fan speed `0` stands for. `Auto` = the unit chooses the speed itself (\"Auto\" on the AC remote). `Off` = the fan stops. Not used when `Fan auto/manual (fan-coil units)` is set.",
++              "label": "Zero fan speed mode (AC units)",
+               "options": {
+                 "auto": "[%key:common::state::auto%]",
+                 "off": "[%key:common::state::off%]"
+@@ -653,6 +657,10 @@
+               "description": "HVAC controller mode and preset status. Eberle Status octet (KNX AN 097/07 rev 3) non-standardized DPT.",
+               "label": "Controller status"
+             },
++            "ga_fan_auto": {
++              "description": "For fan-coil thermostats with a separate automatic fan object (e.g. \"Fan auto/manual\", DPT 1.003). Adds the fan mode `Auto`, in which the thermostat chooses the speed. Choosing a speed switches the thermostat to manual and keeps that speed. Speed `0` is not offered, as the thermostat only stops the fan when it is off. Leave empty for AC units; use `Zero fan speed mode` instead.",
++              "label": "Fan auto/manual (fan-coil units)"
++            },
+             "ga_fan_speed": {
+               "description": "Set and read the fan speed. Pick the DPT your device uses: `Percent` (5.001, also for 0-10 V variable fans), `Steps` (5.010) or `Fan stage` (5.100). The speeds offered follow `Fan steps`.",
+               "label": "Fan speed",
+@@ -719,7 +727,7 @@
+               "title": "Controller mode"
+             },
+             "section_fan": {
+-              "description": "Configuration for fan control (AC units).",
++              "description": "Fan control of AC units and fan-coil units: fan speed, automatic fan mode and swing.",
+               "title": "Fan"
+             },
+             "section_heat_cool": {
+diff --git a/tests/components/knx/snapshots/test_websocket.ambr b/tests/components/knx/snapshots/test_websocket.ambr
+index 69036a35..64f9ba4a 100644
+--- a/tests/components/knx/snapshots/test_websocket.ambr
++++ b/tests/components/knx/snapshots/test_websocket.ambr
+@@ -753,6 +753,47 @@
+         }),
+         'type': 'ha_selector',
+       }),
++      dict({
++        'default': None,
++        'name': 'ga_fan_auto',
++        'optional': True,
++        'options': dict({
++          'passive': True,
++          'state': dict({
++            'required': False,
++          }),
++          'validDPTs': list([
++            dict({
++              'main': 1,
++              'sub': 1,
++            }),
++            dict({
++              'main': 1,
++              'sub': 2,
++            }),
++            dict({
++              'main': 1,
++              'sub': 3,
++            }),
++          ]),
++          'write': dict({
++            'required': False,
++          }),
++        }),
++        'required': False,
++        'type': 'knx_group_address',
++      }),
++      dict({
++        'default': False,
++        'name': 'fan_auto_invert',
++        'optional': True,
++        'required': False,
++        'selector': dict({
++          'boolean': dict({
++          }),
++        }),
++        'type': 'ha_selector',
++      }),
+       dict({
+         'default': 'off',
+         'name': 'fan_zero_mode',
+diff --git a/tests/components/knx/test_climate.py b/tests/components/knx/test_climate.py
+index d55d8b32..4ae94f5f 100644
+--- a/tests/components/knx/test_climate.py
++++ b/tests/components/knx/test_climate.py
+@@ -8,6 +8,7 @@ from homeassistant.components.knx.const import CONF_SYNC_STATE, ClimateConf
+ from homeassistant.components.knx.schema import ClimateSchema
+ from homeassistant.const import CONF_NAME, STATE_IDLE, Platform
+ from homeassistant.core import HomeAssistant
++from homeassistant.exceptions import ServiceValidationError
+ from homeassistant.helpers import entity_registry as er
+ from homeassistant.setup import async_setup_component
+ 
+@@ -864,6 +865,162 @@ async def test_fan_speed_zero_mode_auto(hass: HomeAssistant, knx: KNXTestKit) ->
+     knx.assert_state("climate.test", HVACMode.HEAT, fan_mode="auto")
+ 
+ 
++@pytest.mark.parametrize(
++    ("invert", "auto_payload", "manual_payload"),
++    [
++        pytest.param(False, True, False, id="normal"),
++        pytest.param(True, False, True, id="inverted"),
++    ],
++)
++async def test_fan_auto(
++    hass: HomeAssistant,
++    knx: KNXTestKit,
++    invert: bool,
++    auto_payload: bool,
++    manual_payload: bool,
++) -> None:
++    """Test KNX climate fan auto object."""
++    await knx.setup_integration(
++        {
++            ClimateSchema.PLATFORM: {
++                CONF_NAME: "test",
++                ClimateSchema.CONF_TEMPERATURE_ADDRESS: "1/2/3",
++                ClimateSchema.CONF_TARGET_TEMPERATURE_ADDRESS: "1/2/4",
++                ClimateSchema.CONF_TARGET_TEMPERATURE_STATE_ADDRESS: "1/2/5",
++                ClimateSchema.CONF_FAN_SPEED_ADDRESS: "1/2/6",
++                ClimateSchema.CONF_FAN_SPEED_STATE_ADDRESS: "1/2/7",
++                ClimateSchema.CONF_FAN_AUTO_ADDRESS: "1/2/8",
++                ClimateSchema.CONF_FAN_AUTO_STATE_ADDRESS: "1/2/9",
++                ClimateConf.FAN_AUTO_INVERT: invert,
++                ClimateConf.FAN_MAX_STEP: 3,
++                ClimateConf.FAN_SPEED_MODE: "step",
++                # not used with a fan auto object - no speed 0 mode
++                ClimateConf.FAN_ZERO_MODE: "auto",
++            }
++        }
++    )
++    await knx.assert_read("1/2/3", response=RAW_FLOAT_21_0, ignore_order=True)
++    await knx.assert_read("1/2/5", response=RAW_FLOAT_22_0, ignore_order=True)
++    await knx.assert_read("1/2/7", response=(0x02,), ignore_order=True)
++    await knx.assert_read("1/2/9", response=auto_payload, ignore_order=True)
++    knx.assert_state(
++        "climate.test",
++        HVACMode.HEAT,
++        fan_mode="auto",
++        fan_modes=["auto", "low", "medium", "high"],
++    )
++
++    # the controller changes the speed while in auto
++    await knx.receive_write("1/2/7", (0x03,))
++    knx.assert_state("climate.test", HVACMode.HEAT, fan_mode="auto")
++
++    # manual from the bus shows the speed
++    await knx.receive_write("1/2/9", manual_payload)
++    knx.assert_state("climate.test", HVACMode.HEAT, fan_mode="high")
++
++    # a speed switches to manual first, then sends the speed
++    await hass.services.async_call(
++        "climate",
++        "set_fan_mode",
++        {"entity_id": "climate.test", "fan_mode": "low"},
++        blocking=True,
++    )
++    await knx.assert_write("1/2/8", manual_payload)
++    await knx.assert_write("1/2/6", (0x01,))
++    knx.assert_state("climate.test", HVACMode.HEAT, fan_mode="low")
++
++    # speed 0 is no fan mode - the controller only stops the fan when off
++    await knx.receive_write("1/2/7", (0x00,))
++    knx.assert_state("climate.test", HVACMode.HEAT, fan_mode=None)
++    with pytest.raises(ServiceValidationError):
++        await hass.services.async_call(
++            "climate",
++            "set_fan_mode",
++            {"entity_id": "climate.test", "fan_mode": "off"},
++            blocking=True,
++        )
++    await knx.assert_no_telegram()
++
++    # auto only writes the fan auto object
++    await hass.services.async_call(
++        "climate",
++        "set_fan_mode",
++        {"entity_id": "climate.test", "fan_mode": "auto"},
++        blocking=True,
++    )
++    await knx.assert_write("1/2/8", auto_payload)
++    await knx.assert_no_telegram()
++    knx.assert_state("climate.test", HVACMode.HEAT, fan_mode="auto")
++
++
++@pytest.mark.parametrize(
++    ("speed_mode", "max_step", "fan_modes", "received", "shown", "selected", "sent"),
++    [
++        pytest.param(
++            "step",
++            5,
++            ["auto", "1", "2", "3", "4", "5"],
++            (0x04,),
++            "4",
++            "2",
++            (0x02,),
++            id="5_steps",
++        ),
++        pytest.param(
++            "percent",
++            4,
++            ["auto", "25%", "50%", "75%", "100%"],
++            (168,),  # 66 % - closest is 75 %
++            "75%",
++            "25%",
++            (64,),
++            id="percent_4_steps",
++        ),
++    ],
++)
++async def test_fan_auto_speeds_from_config(
++    hass: HomeAssistant,
++    knx: KNXTestKit,
++    speed_mode: str,
++    max_step: int,
++    fan_modes: list[str],
++    received: tuple[int],
++    shown: str,
++    selected: str,
++    sent: tuple[int],
++) -> None:
++    """Test fan auto keeps the configured speeds, without speed 0."""
++    await knx.setup_integration(
++        {
++            ClimateSchema.PLATFORM: {
++                CONF_NAME: "test",
++                ClimateSchema.CONF_TEMPERATURE_ADDRESS: "1/2/3",
++                ClimateSchema.CONF_TARGET_TEMPERATURE_ADDRESS: "1/2/4",
++                ClimateSchema.CONF_TARGET_TEMPERATURE_STATE_ADDRESS: "1/2/5",
++                ClimateSchema.CONF_FAN_SPEED_ADDRESS: "1/2/6",
++                ClimateSchema.CONF_FAN_SPEED_STATE_ADDRESS: "1/2/7",
++                ClimateSchema.CONF_FAN_AUTO_ADDRESS: "1/2/8",
++                ClimateConf.FAN_MAX_STEP: max_step,
++                ClimateConf.FAN_SPEED_MODE: speed_mode,
++            }
++        }
++    )
++    await knx.assert_read("1/2/3", response=RAW_FLOAT_21_0, ignore_order=True)
++    await knx.assert_read("1/2/5", response=RAW_FLOAT_22_0, ignore_order=True)
++    await knx.assert_read("1/2/7", response=received, ignore_order=True)
++    knx.assert_state("climate.test", HVACMode.HEAT, fan_mode=shown, fan_modes=fan_modes)
++
++    await hass.services.async_call(
++        "climate",
++        "set_fan_mode",
++        {"entity_id": "climate.test", "fan_mode": selected},
++        blocking=True,
++    )
++    await knx.assert_write("1/2/8", False)
++    await knx.assert_write("1/2/6", sent)
++    knx.assert_state("climate.test", HVACMode.HEAT, fan_mode=selected)
++
++
+ async def test_climate_humidity(hass: HomeAssistant, knx: KNXTestKit) -> None:
+     """Test KNX climate humidity."""
+     await knx.setup_integration(
+@@ -1007,6 +1164,50 @@ async def test_climate_ui_create(
+     knx.assert_state("climate.test", HVACMode.HEAT)
+ 
+ 
++async def test_climate_ui_create_fan_auto(
++    hass: HomeAssistant,
++    knx: KNXTestKit,
++    create_ui_entity: KnxEntityGenerator,
++) -> None:
++    """Test creating a climate entity with a fan auto object."""
++    await knx.setup_integration()
++    await create_ui_entity(
++        platform=Platform.CLIMATE,
++        entity_data={"name": "test"},
++        knx_data={
++            "ga_temperature_current": {"state": "0/0/1"},
++            "target_temperature": {
++                "ga_temperature_target": {"write": "1/1/1", "state": "1/1/2"},
++            },
++            "ga_fan_speed": {"write": "1/4/1", "state": "1/4/2", "dpt": "5.010"},
++            "fan_max_step": 3,
++            "fan_zero_mode": "auto",
++            "ga_fan_auto": {"write": "1/4/7", "state": "1/4/8"},
++            "fan_auto_invert": False,
++            "sync_state": True,
++        },
++    )
++    await knx.assert_read("0/0/1", response=RAW_FLOAT_20_0, ignore_order=True)
++    await knx.assert_read("1/1/2", response=RAW_FLOAT_20_0, ignore_order=True)
++    await knx.assert_read("1/4/2", response=(0x01,), ignore_order=True)
++    await knx.assert_read("1/4/8", response=False, ignore_order=True)
++    knx.assert_state(
++        "climate.test",
++        HVACMode.HEAT,
++        fan_mode="low",
++        fan_modes=["auto", "low", "medium", "high"],
++    )
++
++    await hass.services.async_call(
++        "climate",
++        "set_fan_mode",
++        {"entity_id": "climate.test", "fan_mode": "auto"},
++        blocking=True,
++    )
++    await knx.assert_write("1/4/7", True)
++    knx.assert_state("climate.test", HVACMode.HEAT, fan_mode="auto")
++
++
+ async def test_climate_ui_load(knx: KNXTestKit) -> None:
+     """Test loading climate entities from storage."""
+     await knx.setup_integration(config_store_fixture="config_store_climate.json")
+diff --git a/tests/components/knx/test_config_store.py b/tests/components/knx/test_config_store.py
+index 030df5ad..8b0aba59 100644
+--- a/tests/components/knx/test_config_store.py
++++ b/tests/components/knx/test_config_store.py
+@@ -1961,6 +1961,7 @@ TYPED_CONFIG_CASES = [
+             "default_controller_mode": "heat",
+             "fan_max_step": 3,
+             "fan_zero_mode": "off",
++            "fan_auto_invert": False,
+             "sync_state": True,
+         },
+         id="climate_setpoint_shift",
+-- 
+2.53.0
+

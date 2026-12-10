@@ -1,0 +1,226 @@
+From ad269eba9435171a209222a10fcff197b2e8ff14 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jo=C3=A3o=20Archer?=
+ <17881152+archerix@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:16:38 +0000
+Subject: [PATCH] feat(devices): add fan auto/manual object to Climate
+
+Add `group_address_fan_auto`, `group_address_fan_auto_state` and
+`fan_auto_invert` to `Climate`, with `set_fan_auto()` and
+`current_fan_auto`. Fan-coil thermostats use this 1-bit object to switch
+the fan between automatic and manual speed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/changelog.md                  |  1 +
+ docs/climate.md                    |  6 +++
+ test/devices_tests/climate_test.py | 64 ++++++++++++++++++++++++++++++
+ test/str_test.py                   |  3 ++
+ xknx/devices/climate.py            | 25 ++++++++++++
+ 5 files changed, 99 insertions(+)
+
+diff --git a/docs/changelog.md b/docs/changelog.md
+index c1a5e90c..12b1520e 100644
+--- a/docs/changelog.md
++++ b/docs/changelog.md
+@@ -30,6 +30,7 @@ nav_order: 2
+ 
+ ### Devices
+ 
++- Climate: add `group_address_fan_auto`, `group_address_fan_auto_state` and `fan_auto_invert` for the automatic fan speed control object of fan-coil controllers (DPT 1). New `Climate.fan_auto` RemoteValue, `Climate.set_fan_auto()` and `Climate.current_fan_auto`.
+ - Cover: a second `set_position()` while the up/down telegram of a previous one is still queued no longer cancels the auto stopper (the cover drove to the end position instead of stopping at the requested position). An up/down telegram received from the bus always cancels the auto stopper, also while an up/down telegram of `set_position()` is still queued or was never sent.
+ - Cover: `TravelCalculator` no longer raises `ZeroDivisionError` for a cover configured with travel time `0` - the target position is reached immediately.
+ - Climate: `RemoteValueSetpointShift` rounds to the nearest `setpoint_shift_step` instead of truncating (`0.3` K at step `0.1` was sent as `0.2` K) and decoded values are rounded to the precision of the step (`0.3` instead of `0.30000000000000004`). **Behaviour change**
+diff --git a/docs/climate.md b/docs/climate.md
+index 881eb165..3a163588 100644
+--- a/docs/climate.md
++++ b/docs/climate.md
+@@ -22,6 +22,9 @@ Climate are representations of KNX HVAC/Climate controls.
+ - `group_address_setpoint_shift_state` KNX address to read current setpoint_shift. *DPT 6.010* or *DPT 9.002*
+ - `group_address_fan_speed` KNX address for the fan speed. *DPT 5.001 / 5.010*
+ - `group_address_fan_speed_state` KNX address for reading fan speed. *DPT 5.001 / 5.010*
++- `group_address_fan_auto` KNX address for switching automatic fan speed control on (the controller sets the fan speed itself) or off (the fan speed set via `group_address_fan_speed` is kept). *DPT 1*
++- `group_address_fan_auto_state` KNX address for reading the automatic fan speed control state. *DPT 1*
++- `fan_auto_invert` Invert fan auto (`0` = automatic, `1` = manual). Default: `False`
+ - `group_address_swing` KNX address for fan swing. If `group_address_horizontal_swing` is present this should refer to vertical swing *DPT 1*
+ - `group_address_swing_state` KNX address for reading fan swing. If `group_address_horizontal_swing` is present this should refer to vertical swing *DPT 1*
+ - `group_address_horizontal_swing` KNX address for horizontal fan swing. *DPT 1*
+@@ -88,6 +91,9 @@ climate = Climate(
+     group_address_setpoint_shift_state="",
+     group_address_fan_speed=None,
+     group_address_fan_speed_state=None,
++    group_address_fan_auto=None,
++    group_address_fan_auto_state=None,
++    fan_auto_invert=False,
+     group_address_swing=None,
+     group_address_swing_sate=None,
+     group_address_horizontal_swing=None,
+diff --git a/test/devices_tests/climate_test.py b/test/devices_tests/climate_test.py
+index 60a4d36a..56c7c4b7 100644
+--- a/test/devices_tests/climate_test.py
++++ b/test/devices_tests/climate_test.py
+@@ -2210,6 +2210,70 @@ class TestClimate:
+         )
+         assert climate_percent.current_fan_speed == 55
+ 
++    async def test_fan_auto(self) -> None:
++        """Test automatic fan speed control functionality."""
++        xknx = XKNX()
++        climate = Climate(
++            xknx,
++            name="TestClimate",
++            group_address_fan_auto="1/2/3",
++            group_address_fan_auto_state="1/2/4",
++        )
++        xknx.devices.async_add(climate)
++
++        # Test initial state
++        assert climate.fan_auto.initialized
++        assert climate.current_fan_auto is None
++
++        xknx.devices.process(
++            Telegram(
++                destination_address=GroupAddress("1/2/4"),
++                payload=GroupValueWrite(DPTBinary(True)),
++            )
++        )
++        assert climate.current_fan_auto is True
++
++        await climate.set_fan_auto(False)
++        assert xknx.telegrams.qsize() == 1
++        telegram = xknx.telegrams.get_nowait()
++        assert telegram == Telegram(
++            destination_address=GroupAddress("1/2/3"),
++            payload=GroupValueWrite(DPTBinary(False)),
++        )
++
++    async def test_fan_auto_invert(self) -> None:
++        """Test inverted automatic fan speed control."""
++        xknx = XKNX()
++        climate = Climate(
++            xknx,
++            name="TestClimate",
++            group_address_fan_auto="1/2/3",
++            fan_auto_invert=True,
++        )
++        xknx.devices.async_add(climate)
++
++        xknx.devices.process(
++            Telegram(
++                destination_address=GroupAddress("1/2/3"),
++                payload=GroupValueWrite(DPTBinary(False)),
++            )
++        )
++        assert climate.current_fan_auto is True
++
++        await climate.set_fan_auto(False)
++        telegram = xknx.telegrams.get_nowait()
++        assert telegram == Telegram(
++            destination_address=GroupAddress("1/2/3"),
++            payload=GroupValueWrite(DPTBinary(True)),
++        )
++
++    async def test_fan_auto_not_configured(self) -> None:
++        """Test climate without automatic fan speed control."""
++        xknx = XKNX()
++        climate = Climate(xknx, name="TestClimate", group_address_temperature="1/2/1")
++        assert not climate.fan_auto.initialized
++        assert climate.current_fan_auto is None
++
+     async def test_swing(self) -> None:
+         """Test fan speed functionality."""
+         xknx = XKNX()
+diff --git a/test/str_test.py b/test/str_test.py
+index b8b5d8de..7dbfc4bd 100644
+--- a/test/str_test.py
++++ b/test/str_test.py
+@@ -149,6 +149,8 @@ class TestStringRepresentations:
+             group_address_on_off_state="1/2/15",
+             group_address_fan_speed="1/2/16",
+             group_address_fan_speed_state="1/2/17",
++            group_address_fan_auto="1/2/22",
++            group_address_fan_auto_state="1/2/23",
+             group_address_swing="1/2/18",
+             group_address_swing_state="1/2/19",
+             group_address_horizontal_swing="1/2/20",
+@@ -163,6 +165,7 @@ class TestStringRepresentations:
+             'setpoint_shift_max="20" setpoint_shift_min="-20" '
+             "group_address_on_off=<1/2/14, 1/2/15, [], None /> "
+             "group_address_fan_speed=<1/2/16, 1/2/17, [], None /> "
++            "group_address_fan_auto=<1/2/22, 1/2/23, [], None /> "
+             "group_address_swing=<1/2/18, 1/2/19, [], None /> "
+             "group_address_horizontal_swing=<1/2/20, 1/2/21, [], None /> />"
+         )
+diff --git a/xknx/devices/climate.py b/xknx/devices/climate.py
+index 935544eb..642f2472 100644
+--- a/xknx/devices/climate.py
++++ b/xknx/devices/climate.py
+@@ -71,6 +71,9 @@ class Climate(Device):
+         group_address_fan_speed: GroupAddressesType = None,
+         group_address_fan_speed_state: GroupAddressesType = None,
+         fan_speed_mode: FanSpeedMode = FanSpeedMode.PERCENT,
++        group_address_fan_auto: GroupAddressesType = None,
++        group_address_fan_auto_state: GroupAddressesType = None,
++        fan_auto_invert: bool = False,
+         group_address_humidity_state: GroupAddressesType = None,
+         group_address_swing: GroupAddressesType = None,
+         group_address_swing_state: GroupAddressesType = None,
+@@ -171,6 +174,17 @@ class Climate(Device):
+                 range_to=100,
+             )
+ 
++        self.fan_auto = RemoteValueSwitch(
++            xknx,
++            group_address_fan_auto,
++            group_address_fan_auto_state,
++            sync_state=sync_state,
++            device_name=self.name,
++            feature_name="Fan auto",
++            after_update_cb=self.after_update,
++            invert=fan_auto_invert,
++        )
++
+         self.swing = RemoteValueSwitch(
+             xknx,
+             group_address_swing,
+@@ -210,6 +224,7 @@ class Climate(Device):
+         yield self.active
+         yield self.command_value
+         yield self.fan_speed
++        yield self.fan_auto
+         yield self.swing
+         yield self.horizontal_swing
+         yield self.humidity
+@@ -289,6 +304,10 @@ class Climate(Device):
+         """Set the fan to a designated speed."""
+         self.fan_speed.set(speed)
+ 
++    async def set_fan_auto(self, fan_auto: bool) -> None:
++        """Set automatic fan speed control on (True) or off (False)."""
++        self.fan_auto.set(fan_auto)
++
+     async def set_swing(self, swing: bool) -> None:
+         """Set swing to the designated state."""
+         self.swing.set(swing)
+@@ -367,6 +386,11 @@ class Climate(Device):
+         """Return current speed of fan."""
+         return self.fan_speed.value
+ 
++    @property
++    def current_fan_auto(self) -> bool | None:
++        """Return True if the fan speed is controlled automatically."""
++        return self.fan_auto.value
++
+     @property
+     def current_swing(self) -> bool | None:
+         """Return current swing state."""
+@@ -403,6 +427,7 @@ class Climate(Device):
+             f'setpoint_shift_min="{self.setpoint_shift_min}" '
+             f"group_address_on_off={self.on.group_addr_str()} "
+             f"group_address_fan_speed={self.fan_speed.group_addr_str()} "
++            f"group_address_fan_auto={self.fan_auto.group_addr_str()} "
+             f"group_address_swing={self.swing.group_addr_str()} "
+             f"group_address_horizontal_swing={self.horizontal_swing.group_addr_str()} "
+             "/>"
+-- 
+2.53.0
+
